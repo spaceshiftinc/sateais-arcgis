@@ -23,6 +23,7 @@ internal static class Sentences
         ConflictException => "The resource is not ready yet. Please wait a moment and try again.",
         PayloadTooLargeException => "The request was too large for the server.",
         RateLimitException => "You already have the maximum number of jobs running. Wait for one to finish, then submit again.",
+        MaintenanceException maintenance => Maintenance(maintenance),
         ApiException => ServerUnavailable,
         _ => NoNetwork,
     };
@@ -52,6 +53,7 @@ internal static class Sentences
         // Not a failure: the job succeeded, the result is just not something a map can show.
         UnsupportedResultFormatException => "This result is not a map layer, so it cannot be opened in ArcGIS Pro. Open it in the console to download it.",
         ConflictException => "The job is not completed yet. Please wait a moment and try again.",
+        MaintenanceException maintenance => Maintenance(maintenance),
         ApiException => ServerUnavailable,
         _ => NoNetwork,
     };
@@ -61,6 +63,7 @@ internal static class Sentences
     {
         AuthNotConfiguredException => "Please register an API key first.",
         AuthenticationException => "Invalid API key. Please check your settings.",
+        MaintenanceException maintenance => Maintenance(maintenance),
         ApiException => ServerUnavailable,
         _ => NoNetwork,
     };
@@ -70,9 +73,12 @@ internal static class Sentences
         AuthenticationException => "Invalid API key. Please check the key issued in the console.",
         PermissionDeniedException => "Your account does not have access to this endpoint. Please contact support.",
         NotFoundException => "Could not reach the server. Please try again shortly.",
+        MaintenanceException maintenance => Maintenance(maintenance),
         ApiException => "The server is not responding. Please try again in a moment.",
         _ => "No network connection. Please check your internet connection.",
     };
+
+    private static string Maintenance(MaintenanceException e) => Core.Wording.Wording.MaintenanceLabel(e.RetryAfterSeconds);
 
     public static string Connected(Account account)
     {

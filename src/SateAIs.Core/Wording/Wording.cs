@@ -129,6 +129,23 @@ public static partial class Wording
         };
     }
 
+    /// <summary>
+    /// The API is stopped for planned maintenance, and roughly when to come back. Minutes round up:
+    /// a time that comes too early sends people back too soon. Null means no usable estimate.
+    /// </summary>
+    public static string MaintenanceLabel(int? retryAfterSeconds)
+    {
+        if (retryAfterSeconds is not { } seconds)
+        {
+            return "SateAIs is under maintenance. Please try again later.";
+        }
+        var total = Math.Max(1, (int)Math.Ceiling(seconds / 60.0));
+        var parts = new[] { (Value: total / 60, Unit: "hour"), (Value: total % 60, Unit: "minute") }
+            .Where(p => p.Value > 0)
+            .Select(p => $"{p.Value} {p.Unit}{(p.Value == 1 ? "" : "s")}");
+        return $"SateAIs is under maintenance. Please try again in about {string.Join(" ", parts)}.";
+    }
+
     /// <summary>Area in km²: no decimals from 100 km² up, two below.</summary>
     public static string AreaKm2Label(double km2) => $"{PyFormat.Fixed(km2, km2 >= 100 ? 0 : 2)} km²";
 

@@ -120,6 +120,8 @@ def _report(exc: Exception) -> str:
         return INVALID_REQUEST
     if isinstance(exc, api_errors.UnsupportedResultFormatError):
         return NOT_A_MAP_LAYER
+    if isinstance(exc, api_errors.MaintenanceError):
+        return wording.maintenance_label(exc.retry_after)
     if isinstance(exc, api_errors.APIError):
         return NO_CONNECTION if exc.status_code == 0 else SERVER_UNAVAILABLE
     # Our own exceptions already carry a sentence.
@@ -688,16 +690,24 @@ class RunDetection(_AoiToolBase):
 
         Geoprocessing runs on its own thread, so the map stays usable while
         waiting, and cancellation is honoured. A few failed status checks are
-        tolerated; a job the server no longer knows is not retried.
+        tolerated; a job the server no longer knows is not retried. Planned
+        maintenance is waited out and does not count as a failed check.
         """
         arcpy.SetProgressor("default", "Waiting for the job to finish...")
         elapsed = 0
         errors = 0
+        in_maintenance = False
         while elapsed < MAX_WAIT_SECONDS:
+            pause = POLL_INTERVAL_SECONDS
             try:
                 job = client.jobs.status(job_id)
             except api_errors.NotFoundError:
                 raise
+            except api_errors.MaintenanceError as exc:
+                pause = min(max(pause, exc.retry_after or 0), MAX_WAIT_SECONDS - elapsed)
+                if not in_maintenance:
+                    in_maintenance = True
+                    arcpy.AddWarning(f"{_report(exc)} Still waiting for the job.")
             except api_errors.APIError:
                 errors += 1
                 if errors >= POLL_ERROR_BUDGET:
@@ -707,13 +717,14 @@ class RunDetection(_AoiToolBase):
                 )
             else:
                 errors = 0
+                in_maintenance = False
                 if job.is_terminal:
                     return job
                 arcpy.SetProgressorLabel(
                     f"Running for {elapsed // 60} min (status: {job.status.value})"
                 )
-            _sleep(POLL_INTERVAL_SECONDS)
-            elapsed += POLL_INTERVAL_SECONDS
+            _sleep(pause)
+            elapsed += pause
         _fail(
             "Gave up waiting after 24 hours. Pass the job ID to "
             "'3 Results > Download Result' once it completes."

@@ -122,6 +122,9 @@ Carried over from the QGIS plugin's hard-won details:
 
 - Polling every 30 s, give up after 5 consecutive errors or 24 h, and surface why
   (`errors` / `expired` / `gone`)
+- Planned maintenance (503 with code `MAINTENANCE`) is not one of those errors: the
+  next check waits for the longer of 30 s and `Retry-After`, and the user is told
+  once per stop. Tracking a job or pressing Refresh ends the longer wait
 - 404/410 means the server does not know the job: drop it from the list
 - The estimate request is debounced 600 ms and tagged with a generation number so
   a late response cannot overwrite a newer one

@@ -39,6 +39,8 @@ public sealed class JobPoller : IDisposable
     private readonly Dictionary<string, int> _errors = [];
     private readonly Dictionary<string, DateTimeOffset> _firstSeen = [];
     private CancellationTokenSource? _cts;
+    private TaskCompletionSource _tracked = new();
+    private bool _inMaintenance;
     private int _loopId;
     private bool _running;
 
@@ -69,6 +71,12 @@ public sealed class JobPoller : IDisposable
     /// <summary>Polling stopped because no API key is configured. The jobs stay queued for the next <see cref="Track"/>.</summary>
     public event Action? AuthMissing;
 
+    /// <summary>
+    /// The API answered that it is stopped for planned maintenance, once per stop; the argument is
+    /// its estimate in seconds, or null. The jobs stay tracked.
+    /// </summary>
+    public event Action<int?>? Maintenance;
+
     public bool HasPending
     {
         get
@@ -88,6 +96,8 @@ public sealed class JobPoller : IDisposable
     {
         lock (_gate)
         {
+            // Submit and Refresh only get here after the API answered them, so a maintenance wait is out of date.
+            _tracked.TrySetResult();
             foreach (var jobId in jobIds)
             {
                 if (_pending.Contains(jobId) || (_lastStatus.TryGetValue(jobId, out var last) && Terminal.Contains(last)))
@@ -123,10 +133,14 @@ public sealed class JobPoller : IDisposable
             while (!ct.IsCancellationRequested)
             {
                 string[] snapshot;
+                Task tracked;
                 lock (_gate)
                 {
                     snapshot = _pending.ToArray();
+                    _tracked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    tracked = _tracked.Task;
                 }
+                var retryAfter = TimeSpan.Zero;
                 foreach (var jobId in snapshot)
                 {
                     if (ct.IsCancellationRequested)
@@ -161,6 +175,18 @@ public sealed class JobPoller : IDisposable
                         Abandoned?.Invoke(jobId, AbandonReason.Gone);
                         continue;
                     }
+                    catch (MaintenanceException e)
+                    {
+                        // Planned, not a failure of this job: wait it out without using up the error budget.
+                        var asked = TimeSpan.FromSeconds(e.RetryAfterSeconds ?? 0);
+                        retryAfter = asked > retryAfter ? asked : retryAfter;
+                        if (!_inMaintenance)
+                        {
+                            _inMaintenance = true;
+                            Maintenance?.Invoke(e.RetryAfterSeconds);
+                        }
+                        continue;
+                    }
                     catch (Exception)
                     {
                         if (RegisterError(jobId))
@@ -170,6 +196,7 @@ public sealed class JobPoller : IDisposable
                         continue;
                     }
 
+                    _inMaintenance = false;
                     var status = job.Status.WireValue();
                     bool changed;
                     lock (_gate)
@@ -198,7 +225,7 @@ public sealed class JobPoller : IDisposable
                 {
                     return;
                 }
-                await _delay(_interval, ct);
+                await PauseAsync(retryAfter, tracked, ct);
             }
         }
         catch (OperationCanceledException)
@@ -215,6 +242,27 @@ public sealed class JobPoller : IDisposable
                 }
             }
         }
+    }
+
+    /// <summary>
+    /// Waits for the longer of the interval and <paramref name="retryAfter"/>. The longer wait ends
+    /// early when jobs are tracked meanwhile, and in any case just past the tracking limit.
+    /// </summary>
+    private async Task PauseAsync(TimeSpan retryAfter, Task tracked, CancellationToken ct)
+    {
+        if (retryAfter <= _interval)
+        {
+            await _delay(_interval, ct);
+            return;
+        }
+        var limit = _maxTracking + TimeSpan.FromSeconds(1);
+        using var pause = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var delay = _delay(retryAfter < limit ? retryAfter : limit, pause.Token);
+        if (await Task.WhenAny(delay, tracked) == delay)
+        {
+            await delay;
+        }
+        pause.Cancel(); // drops the timer when the wait was cut short
     }
 
     /// <summary>Ends the loop when nothing is left, under the lock so a concurrent Track either sees it running or restarts it.</summary>
