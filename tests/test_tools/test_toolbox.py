@@ -119,6 +119,13 @@ class TestReport:
         assert exc.code not in sentence
 
 
+def test_maintenance_says_when_to_come_back(toolbox):
+    exc = errors.MaintenanceError(503, "MAINTENANCE", "server text", 300)
+    assert toolbox._report(exc) == (
+        "SateAIs is under maintenance. Please try again in about 5 minutes."
+    )
+
+
 class TestGuarded:
     """A known failure is one error line and a normal return: the error message
     marks the run as failed, and nothing reaches the framework to print a traceback."""
@@ -251,3 +258,47 @@ class TestWait:
         client = _client_with([errors.NotFoundError(404, "JOB_NOT_FOUND", "x")])
         with pytest.raises(errors.NotFoundError):
             toolbox.RunDetection._wait(client, "j")
+
+
+class TestWaitDuringMaintenance:
+    """A planned stop is waited out, never counted against the job."""
+
+    @pytest.fixture(autouse=True)
+    def slept(self, toolbox, monkeypatch):
+        slept: list[int] = []
+        monkeypatch.setattr(toolbox, "_sleep", slept.append)
+        return slept
+
+    @pytest.fixture
+    def warnings(self, toolbox, monkeypatch):
+        said: list[str] = []
+        monkeypatch.setattr(toolbox.arcpy, "AddWarning", said.append)
+        return said
+
+    @staticmethod
+    def _maintenance(retry_after=None):
+        return errors.MaintenanceError(503, "MAINTENANCE", "x", retry_after)
+
+    @pytest.mark.parametrize(("retry_after", "pause"), [(300, 300), (10, 30), (0, 30), (None, 30)])
+    def test_waits_the_longer_of_retry_after_and_the_interval(
+        self, toolbox, slept, retry_after, pause
+    ):
+        done = Job(job_id="j", status=JobStatus.COMPLETED)
+        client = _client_with([self._maintenance(retry_after), done])
+        assert toolbox.RunDetection._wait(client, "j") is done
+        assert slept == [pause]
+
+    def test_does_not_use_up_the_error_budget_and_is_said_once(self, toolbox, warnings):
+        done = Job(job_id="j", status=JobStatus.COMPLETED)
+        answers = [self._maintenance(300)] * (toolbox.POLL_ERROR_BUDGET * 4) + [done]
+        assert toolbox.RunDetection._wait(_client_with(answers), "j") is done
+        assert warnings == [
+            "SateAIs is under maintenance. Please try again in about 5 minutes. "
+            "Still waiting for the job."
+        ]
+
+    def test_an_absurd_retry_after_still_ends_at_the_limit(self, toolbox, slept):
+        client = _client_with([self._maintenance(999_999_999)])
+        with pytest.raises(toolbox._ToolFailed):
+            toolbox.RunDetection._wait(client, "j")
+        assert sum(slept) == toolbox.MAX_WAIT_SECONDS

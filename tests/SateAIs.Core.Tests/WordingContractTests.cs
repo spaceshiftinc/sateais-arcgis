@@ -15,7 +15,7 @@ public class WordingContractTests
     private static readonly string[] Functions =
     [
         "credits_label", "coverage_label", "coverage_is_partial", "balance_note", "area_km2_label",
-        "took_label", "format_credits", "job_meta_fields", "area_limit_reason", "failure_label",
+        "took_label", "format_credits", "job_meta_fields", "area_limit_reason", "failure_label", "maintenance_label",
         "warning_messages", "scenes_unavailable", "format_analysis_label", "format_detection_summary",
         "format_detection_outcome", "format_detection_count", "format_relative_seconds", "parse_iso8601",
     ];
@@ -84,6 +84,7 @@ public class WordingContractTests
             .Select(f => new[] { f.Label, f.Value }).ToList(),
         "area_limit_reason" => Wording.Wording.AreaLimitReason(Str(a[0])),
         "failure_label" => Wording.Wording.FailureLabel(Str(a[0]), Str(a[1])),
+        "maintenance_label" => Wording.Wording.MaintenanceLabel(a[0].ValueKind == JsonValueKind.Number ? a[0].GetInt32() : null),
         "warning_messages" => Wording.Wording.WarningMessages(Warnings(a[0])).ToList(),
         "scenes_unavailable" => Wording.Wording.ScenesUnavailable(Warnings(a[0])),
         "format_analysis_label" => JobSummary.FormatAnalysisLabel(Str(a[0])),

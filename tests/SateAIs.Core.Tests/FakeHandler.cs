@@ -13,12 +13,16 @@ internal sealed class FakeHandler : HttpMessageHandler
 
     public List<Sent> Requests { get; } = [];
 
-    public FakeHandler Enqueue(HttpStatusCode status, string body = "", string? contentType = "application/json")
+    public FakeHandler Enqueue(HttpStatusCode status, string body = "", string? contentType = "application/json", string? retryAfter = null)
     {
         _responses.Enqueue(_ =>
         {
             var response = new HttpResponseMessage(status) { Content = new StringContent(body, Encoding.UTF8) };
             response.Content.Headers.ContentType = contentType is null ? null : new MediaTypeHeaderValue(contentType);
+            if (retryAfter is not null)
+            {
+                response.Headers.TryAddWithoutValidation("Retry-After", retryAfter);
+            }
             return response;
         });
         return this;

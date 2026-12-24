@@ -244,4 +244,132 @@ public class JobPollerTests
 
         Assert.True(poller.HasPending); // not finished, just stopped
     }
+
+    // --- planned maintenance: waited out, never counted against the job ---------------
+
+    /// <summary>Answers from a list (an exception is thrown) and records every wait.</summary>
+    private sealed class Script(params object[] answers)
+    {
+        private readonly Queue<object> _answers = new(answers);
+
+        public List<double> Waits { get; } = [];
+
+        public Task<Job> Fetch(string jobId, CancellationToken _) => _answers.Dequeue() switch
+        {
+            Exception e => throw e,
+            JobStatus status => Task.FromResult(new Job(jobId, status)),
+            _ => throw new InvalidOperationException(),
+        };
+
+        public Task Delay(TimeSpan wait, CancellationToken ct)
+        {
+            Waits.Add(wait.TotalSeconds);
+            return NoDelay(wait, ct);
+        }
+    }
+
+    private static MaintenanceException Maintenance(int? retryAfter = null) => new("x", retryAfter);
+
+    [Theory]
+    [InlineData(300, 300)]
+    [InlineData(10, 30)]
+    [InlineData(0, 30)]
+    [InlineData(null, 30)]
+    public async Task During_maintenance_the_next_check_is_the_later_of_retry_after_and_the_interval(int? retryAfter, double wait)
+    {
+        var script = new Script(Maintenance(retryAfter), JobStatus.Processing, JobStatus.Completed);
+        var poller = new JobPoller(script.Fetch, delay: script.Delay);
+        var completed = new List<string>();
+        poller.Completed += completed.Add;
+
+        poller.Track(["a"]);
+        await poller.Loop!;
+
+        Assert.Equal([wait, 30], script.Waits); // and back to the interval afterwards
+        Assert.Equal(["a"], completed);
+    }
+
+    [Fact]
+    public async Task Maintenance_does_not_use_up_the_error_budget()
+    {
+        object[] stop = [.. Enumerable.Repeat(Maintenance(), JobPoller.MaxConsecutiveErrors * 4)];
+        var script = new Script([.. stop, JobStatus.Completed]);
+        var poller = new JobPoller(script.Fetch, delay: script.Delay);
+        var completed = new List<string>();
+        var abandoned = new List<string>();
+        poller.Completed += completed.Add;
+        poller.Abandoned += (id, _) => abandoned.Add(id);
+
+        poller.Track(["a"]);
+        await poller.Loop!;
+
+        Assert.Equal(["a"], completed);
+        Assert.Empty(abandoned);
+    }
+
+    [Fact]
+    public async Task Maintenance_is_reported_once_per_stop()
+    {
+        var script = new Script(Maintenance(300), Maintenance(300), JobStatus.Processing, Maintenance(), JobStatus.Completed);
+        var poller = new JobPoller(script.Fetch, delay: script.Delay);
+        var reported = new List<int?>();
+        poller.Maintenance += reported.Add;
+
+        poller.Track(["a"]);
+        await poller.Loop!;
+
+        Assert.Equal([300, null], reported);
+    }
+
+    [Fact]
+    public async Task Stop_takes_effect_during_the_long_wait()
+    {
+        var script = new Script(Maintenance(3600));
+        var poller = new JobPoller(script.Fetch, delay: Task.Delay);
+        poller.Track(["a"]);
+
+        poller.Stop();
+        await poller.Loop!.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.True(poller.HasPending);
+    }
+
+    [Fact]
+    public async Task A_job_tracked_during_the_long_wait_is_not_held_back()
+    {
+        // A submission or a refresh that went through means the API is back, whatever it said earlier.
+        var script = new Script(Maintenance(3600), JobStatus.Completed, JobStatus.Completed);
+        var poller = new JobPoller(script.Fetch, delay: Task.Delay);
+        var completed = new List<string>();
+        poller.Completed += completed.Add;
+        poller.Track(["a"]);
+
+        poller.Track(["b"]);
+        await poller.Loop!.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(["a", "b"], completed);
+    }
+
+    [Fact]
+    public async Task An_absurd_retry_after_still_ends_at_the_tracking_limit()
+    {
+        var now = DateTimeOffset.UnixEpoch;
+        var script = new Script(Maintenance(int.MaxValue));
+        var poller = new JobPoller(
+            script.Fetch,
+            delay: (wait, _) =>
+            {
+                now += wait;
+                return Task.CompletedTask;
+            },
+            clock: () => now);
+        var abandoned = new List<(string, AbandonReason)>();
+        poller.Abandoned += (id, reason) => abandoned.Add((id, reason));
+
+        poller.Track(["a"]);
+        await poller.Loop!;
+
+        Assert.Equal([("a", AbandonReason.Expired)], abandoned);
+        Assert.True(now - DateTimeOffset.UnixEpoch <= JobPoller.DefaultMaxTracking + TimeSpan.FromSeconds(1));
+    }
 }

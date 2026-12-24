@@ -467,6 +467,56 @@
       "expected": "This run did not finish. Nothing was charged."
     }
   ],
+  "maintenance_label": [
+    {
+      "args": [
+        null
+      ],
+      "expected": "SateAIs is under maintenance. Please try again later."
+    },
+    {
+      "args": [
+        0
+      ],
+      "expected": "SateAIs is under maintenance. Please try again in about 1 minute."
+    },
+    {
+      "args": [
+        60
+      ],
+      "expected": "SateAIs is under maintenance. Please try again in about 1 minute."
+    },
+    {
+      "args": [
+        61
+      ],
+      "expected": "SateAIs is under maintenance. Please try again in about 2 minutes."
+    },
+    {
+      "args": [
+        300
+      ],
+      "expected": "SateAIs is under maintenance. Please try again in about 5 minutes."
+    },
+    {
+      "args": [
+        3541
+      ],
+      "expected": "SateAIs is under maintenance. Please try again in about 1 hour."
+    },
+    {
+      "args": [
+        5400
+      ],
+      "expected": "SateAIs is under maintenance. Please try again in about 1 hour 30 minutes."
+    },
+    {
+      "args": [
+        7260
+      ],
+      "expected": "SateAIs is under maintenance. Please try again in about 2 hours 1 minute."
+    }
+  ],
   "warning_messages": [
     {
       "args": [
