@@ -494,6 +494,28 @@ public class JobPollerTests
     }
 
     [Fact]
+    public async Task The_last_ordinary_wait_is_cut_to_what_is_left()
+    {
+        var now = DateTimeOffset.UnixEpoch;
+        var waits = new List<double>();
+        var poller = new JobPoller(
+            (id, _) => Task.FromResult(new Job(id, JobStatus.Processing)),
+            maxTracking: TimeSpan.FromSeconds(45),
+            delay: (wait, _) =>
+            {
+                waits.Add(wait.TotalSeconds);
+                now += wait;
+                return Task.CompletedTask;
+            },
+            clock: () => now);
+
+        poller.Track(["a"]);
+        await poller.Loop!;
+
+        Assert.Equal([30, 15], waits);
+    }
+
+    [Fact]
     public async Task A_job_that_finished_by_the_limit_is_not_given_up()
     {
         var now = DateTimeOffset.UnixEpoch;

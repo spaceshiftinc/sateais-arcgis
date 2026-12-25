@@ -380,6 +380,12 @@ class TestWaitDuringMaintenance:
         assert sum(slept) == toolbox.MAX_WAIT_SECONDS
         assert client.jobs.answers == [], "asked every hour, and once more at the limit"
 
+    def test_the_last_wait_is_cut_to_what_is_left(self, toolbox, slept):
+        client = _client_with([self._maintenance(3500)] * 26)
+        with pytest.raises(toolbox._ToolFailed):
+            toolbox.RunDetection._wait(client, "j")
+        assert sum(slept) == toolbox.MAX_WAIT_SECONDS
+
     def test_the_limit_counts_the_time_the_requests_take(self, toolbox, clock):
         def slow_status(job_id):
             clock.now += 30
