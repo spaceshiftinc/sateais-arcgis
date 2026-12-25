@@ -26,7 +26,7 @@ public class ApiException : SateAIsException
     /// <summary>The server's text. Diagnostics only; never shown to the user as is.</summary>
     public string ServerMessage { get; }
 
-    public static ApiException ForStatus(int statusCode, string? code, string message) => statusCode switch
+    public static ApiException ForStatus(int statusCode, string? code, string message, int? retryAfterSeconds = null) => statusCode switch
     {
         400 => new ValidationException(code, message),
         401 => new AuthenticationException(code, message),
@@ -36,6 +36,7 @@ public class ApiException : SateAIsException
         409 => new ConflictException(code, message),
         413 => new PayloadTooLargeException(code, message),
         429 => new RateLimitException(code, message),
+        503 when code == MaintenanceException.MaintenanceCode => new MaintenanceException(message, retryAfterSeconds),
         500 or 502 or 503 or 504 => new ServerException(statusCode, code, message),
         _ => new ApiException(statusCode, code, message),
     };
@@ -61,7 +62,30 @@ public sealed class PayloadTooLargeException(string? code, string message) : Api
 
 public sealed class RateLimitException(string? code, string message) : ApiException(429, code, message);
 
-public sealed class ServerException(int statusCode, string? code, string message) : ApiException(statusCode, code, message);
+public class ServerException(int statusCode, string? code, string message) : ApiException(statusCode, code, message);
+
+/// <summary>The API is stopped for planned maintenance (503 with code <c>MAINTENANCE</c>).</summary>
+public sealed class MaintenanceException(string message, int? retryAfterSeconds)
+    : ServerException(503, MaintenanceCode, message)
+{
+    public const string MaintenanceCode = "MAINTENANCE";
+
+    /// <summary>However long the server says the stop lasts, ask again after this long: it may be back early.</summary>
+    public static readonly TimeSpan MaxPause = TimeSpan.FromHours(1);
+
+    /// <summary>The server's <c>Retry-After</c>; null when it was absent or unreadable.</summary>
+    public int? RetryAfterSeconds { get; } = retryAfterSeconds;
+
+    /// <summary>How long to leave the API alone before asking again; zero when it gave no time.</summary>
+    public TimeSpan Pause
+    {
+        get
+        {
+            var asked = TimeSpan.FromSeconds(RetryAfterSeconds ?? 0);
+            return asked < MaxPause ? asked : MaxPause;
+        }
+    }
+}
 
 /// <summary>The job succeeded, but its result is not GeoJSON and cannot become a layer.</summary>
 public sealed class UnsupportedResultFormatException(string contentType)

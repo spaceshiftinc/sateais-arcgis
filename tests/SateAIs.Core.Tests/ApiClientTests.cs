@@ -98,6 +98,47 @@ public class ApiClientTests
         Assert.Equal("server text", exception.ServerMessage);
     }
 
+    private const string MaintenanceBody = """{"error":{"code":"MAINTENANCE","message":"server text"}}""";
+
+    [Fact]
+    public async Task Maintenance_is_told_apart_and_is_still_a_server_error()
+    {
+        var handler = new FakeHandler().Enqueue(HttpStatusCode.ServiceUnavailable, MaintenanceBody, retryAfter: "300");
+        var exception = await Assert.ThrowsAnyAsync<ServerException>(() => Client(handler).SubmitAsync(Range));
+
+        var maintenance = Assert.IsType<MaintenanceException>(exception);
+        Assert.Equal(300, maintenance.RetryAfterSeconds);
+        Assert.Equal((503, "MAINTENANCE", "server text"), (maintenance.StatusCode, maintenance.Code, maintenance.ServerMessage));
+        Assert.Single(handler.Requests); // a submission is never sent again on its own
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("soon")]
+    [InlineData("-5")]
+    [InlineData("1.5")]
+    [InlineData("99999999999999999999")]
+    [InlineData("Wed, 21 Oct 2026 07:28:00 GMT")]
+    public async Task An_unreadable_retry_after_is_empty(string? header)
+    {
+        var handler = new FakeHandler().Enqueue(HttpStatusCode.ServiceUnavailable, MaintenanceBody, retryAfter: header);
+        var exception = await Assert.ThrowsAsync<MaintenanceException>(() => Client(handler).GetJobAsync("j"));
+        Assert.Null(exception.RetryAfterSeconds);
+    }
+
+    [Theory]
+    [InlineData(503, """{"error":{"code":"SERVICE_UNAVAILABLE","message":"x"}}""")]
+    [InlineData(503, "")]
+    [InlineData(500, MaintenanceBody)]
+    [InlineData(502, MaintenanceBody)]
+    public async Task Any_other_5xx_is_not_maintenance(int status, string body)
+    {
+        var handler = new FakeHandler().Enqueue((HttpStatusCode)status, body, retryAfter: "300");
+        // ThrowsAsync matches the exact type
+        await Assert.ThrowsAsync<ServerException>(() => Client(handler).GetJobAsync("j"));
+    }
+
     [Theory]
     [InlineData("""{"error":"RATE_LIMITED","error_message":"slow down"}""", "RATE_LIMITED", "slow down")]
     [InlineData("""{"error_code":"VALIDATION_ERROR","message":"bad polygon"}""", "VALIDATION_ERROR", "bad polygon")]

@@ -195,9 +195,11 @@ public sealed class SateAIsApiClient : IDisposable
             {
                 raw = "";
             }
+            // Only the seconds form counts; the API never sends a date.
+            var retryAfter = (int?)response.Headers.RetryAfter?.Delta?.TotalSeconds;
             response.Dispose();
             var (code, message) = ParseError(raw, reason);
-            throw ApiException.ForStatus(status, code, message);
+            throw ApiException.ForStatus(status, code, message, retryAfter);
         }
         return response;
     }

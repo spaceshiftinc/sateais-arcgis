@@ -2,10 +2,10 @@ using System.Globalization;
 using SateAIs.Core.Api;
 using SateAIs.Core.Credentials;
 
-namespace SateAIs.AddIn.Analysis;
+namespace SateAIs.Core.Wording;
 
 /// <summary>What the user reads when a request fails. Same sentences as the QGIS plugin; never the server's text.</summary>
-internal static class Sentences
+public static class Sentences
 {
     public const string InvalidInput = "Please fill in the required fields.";
     public const string ServerUnavailable = "The server is temporarily unavailable. Please try again later.";
@@ -23,6 +23,7 @@ internal static class Sentences
         ConflictException => "The resource is not ready yet. Please wait a moment and try again.",
         PayloadTooLargeException => "The request was too large for the server.",
         RateLimitException => "You already have the maximum number of jobs running. Wait for one to finish, then submit again.",
+        MaintenanceException maintenance => Maintenance(maintenance),
         ApiException => ServerUnavailable,
         _ => NoNetwork,
     };
@@ -32,7 +33,7 @@ internal static class Sentences
     {
         if (e is ValidationException validation)
         {
-            var reason = Core.Wording.Wording.AreaLimitReason(validation.ServerMessage);
+            var reason = Wording.AreaLimitReason(validation.ServerMessage);
             if (reason.Length > 0)
             {
                 return reason;
@@ -52,6 +53,7 @@ internal static class Sentences
         // Not a failure: the job succeeded, the result is just not something a map can show.
         UnsupportedResultFormatException => "This result is not a map layer, so it cannot be opened in ArcGIS Pro. Open it in the console to download it.",
         ConflictException => "The job is not completed yet. Please wait a moment and try again.",
+        MaintenanceException maintenance => Maintenance(maintenance),
         ApiException => ServerUnavailable,
         _ => NoNetwork,
     };
@@ -61,6 +63,7 @@ internal static class Sentences
     {
         AuthNotConfiguredException => "Please register an API key first.",
         AuthenticationException => "Invalid API key. Please check your settings.",
+        MaintenanceException maintenance => Maintenance(maintenance),
         ApiException => ServerUnavailable,
         _ => NoNetwork,
     };
@@ -70,9 +73,16 @@ internal static class Sentences
         AuthenticationException => "Invalid API key. Please check the key issued in the console.",
         PermissionDeniedException => "Your account does not have access to this endpoint. Please contact support.",
         NotFoundException => "Could not reach the server. Please try again shortly.",
+        MaintenanceException maintenance => Maintenance(maintenance),
         ApiException => "The server is not responding. Please try again in a moment.",
         _ => "No network connection. Please check your internet connection.",
     };
+
+    /// <summary>The API stopped for maintenance while jobs are being tracked.</summary>
+    public static string ForTracking(int? retryAfterSeconds) =>
+        Wording.MaintenanceLabel(retryAfterSeconds) + " Your jobs are still being tracked.";
+
+    private static string Maintenance(MaintenanceException e) => Wording.MaintenanceLabel(e.RetryAfterSeconds);
 
     public static string Connected(Account account)
     {

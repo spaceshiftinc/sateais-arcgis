@@ -1,7 +1,7 @@
 using System.Diagnostics;
-using SateAIs.AddIn.Analysis;
 using SateAIs.Core.Api;
 using SateAIs.Core.Credentials;
+using SateAIs.Core.Wording;
 
 namespace SateAIs.AddIn.Settings;
 

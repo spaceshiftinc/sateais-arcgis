@@ -41,6 +41,7 @@ FUNCTIONS = {
     "job_meta_fields": _job_meta_fields,
     "area_limit_reason": wording.area_limit_reason,
     "failure_label": wording.failure_label,
+    "maintenance_label": lambda seconds: wording.maintenance_label(seconds),
     "warning_messages": wording.warning_messages,
     "scenes_unavailable": wording.scenes_unavailable,
     "format_analysis_label": job_summary.format_analysis_label,

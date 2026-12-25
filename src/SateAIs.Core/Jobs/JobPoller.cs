@@ -39,6 +39,8 @@ public sealed class JobPoller : IDisposable
     private readonly Dictionary<string, int> _errors = [];
     private readonly Dictionary<string, DateTimeOffset> _firstSeen = [];
     private CancellationTokenSource? _cts;
+    private TaskCompletionSource _tracked = new();
+    private bool _inMaintenance;
     private int _loopId;
     private bool _running;
 
@@ -69,6 +71,13 @@ public sealed class JobPoller : IDisposable
     /// <summary>Polling stopped because no API key is configured. The jobs stay queued for the next <see cref="Track"/>.</summary>
     public event Action? AuthMissing;
 
+    /// <summary>
+    /// The API answered that it is stopped for planned maintenance, once per stop; the argument is
+    /// its estimate in seconds, or null. The jobs stay tracked. The stop counts as over once a
+    /// whole round of checks was answered, or <see cref="Track"/> is called.
+    /// </summary>
+    public event Action<int?>? Maintenance;
+
     public bool HasPending
     {
         get
@@ -88,6 +97,9 @@ public sealed class JobPoller : IDisposable
     {
         lock (_gate)
         {
+            // Submit and Refresh only get here after the API answered them, so a maintenance wait is out of date.
+            _tracked.TrySetResult();
+            _inMaintenance = false;
             foreach (var jobId in jobIds)
             {
                 if (_pending.Contains(jobId) || (_lastStatus.TryGetValue(jobId, out var last) && Terminal.Contains(last)))
@@ -123,21 +135,24 @@ public sealed class JobPoller : IDisposable
             while (!ct.IsCancellationRequested)
             {
                 string[] snapshot;
+                HashSet<string> due;
+                Task tracked;
                 lock (_gate)
                 {
                     snapshot = _pending.ToArray();
+                    // These get one last check in this round before they are given up.
+                    due = [.. snapshot.Where(jobId => TimeLeft(jobId) <= TimeSpan.Zero)];
+                    _tracked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    tracked = _tracked.Task;
                 }
+                var pause = TimeSpan.Zero;
+                MaintenanceException? stop = null;
+                var allAnswered = true;
                 foreach (var jobId in snapshot)
                 {
                     if (ct.IsCancellationRequested)
                     {
                         return;
-                    }
-                    if (_clock() - FirstSeen(jobId) > _maxTracking)
-                    {
-                        Drop(jobId);
-                        Abandoned?.Invoke(jobId, AbandonReason.Expired);
-                        continue;
                     }
 
                     Job job;
@@ -161,8 +176,16 @@ public sealed class JobPoller : IDisposable
                         Abandoned?.Invoke(jobId, AbandonReason.Gone);
                         continue;
                     }
+                    catch (MaintenanceException e)
+                    {
+                        // Planned, not a failure of this job: wait it out without using up the error budget.
+                        pause = e.Pause > pause ? e.Pause : pause;
+                        stop ??= e;
+                        continue;
+                    }
                     catch (Exception)
                     {
+                        allAnswered = false;
                         if (RegisterError(jobId))
                         {
                             Abandoned?.Invoke(jobId, AbandonReason.Errors);
@@ -194,11 +217,20 @@ public sealed class JobPoller : IDisposable
                     }
                 }
 
+                foreach (var jobId in due.Where(IsPending))
+                {
+                    Drop(jobId);
+                    Abandoned?.Invoke(jobId, AbandonReason.Expired);
+                }
                 if (TryFinish(loopId))
                 {
                     return;
                 }
-                await _delay(_interval, ct);
+                if (IsNewStop(stop, allAnswered))
+                {
+                    Maintenance?.Invoke(stop!.RetryAfterSeconds);
+                }
+                await PauseAsync(pause, tracked, ct);
             }
         }
         catch (OperationCanceledException)
@@ -214,6 +246,38 @@ public sealed class JobPoller : IDisposable
                     _running = false;
                 }
             }
+        }
+    }
+
+    /// <summary>
+    /// Waits for the longer of the interval and <paramref name="pause"/>, but no job past its
+    /// tracking limit. The longer wait ends early when jobs are tracked meanwhile.
+    /// </summary>
+    private async Task PauseAsync(TimeSpan pause, Task tracked, CancellationToken ct)
+    {
+        var limit = TimeToNextLimit();
+        if (pause <= _interval)
+        {
+            await _delay(_interval < limit ? _interval : limit, ct);
+            return;
+        }
+        using var timer = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var delay = _delay(pause < limit ? pause : limit, timer.Token);
+        if (await Task.WhenAny(delay, tracked) == delay)
+        {
+            await delay;
+        }
+        timer.Cancel(); // drops the timer when the wait was cut short
+    }
+
+    /// <summary>Whether to tell the user: maintenance was met, and not already in the round before.</summary>
+    private bool IsNewStop(MaintenanceException? stop, bool allAnswered)
+    {
+        lock (_gate)
+        {
+            var told = _inMaintenance;
+            _inMaintenance = stop is not null || (told && !allAnswered);
+            return stop is not null && !told;
         }
     }
 
@@ -234,16 +298,24 @@ public sealed class JobPoller : IDisposable
         }
     }
 
-    private DateTimeOffset FirstSeen(string jobId)
+    private bool IsPending(string jobId)
     {
         lock (_gate)
         {
-            if (!_firstSeen.TryGetValue(jobId, out var seen))
-            {
-                seen = _clock();
-                _firstSeen[jobId] = seen;
-            }
-            return seen;
+            return _pending.Contains(jobId);
+        }
+    }
+
+    /// <summary>Until the job has been followed for the maximum time. Call under the lock.</summary>
+    private TimeSpan TimeLeft(string jobId) => _firstSeen[jobId] + _maxTracking - _clock();
+
+    /// <summary>Until the first of the pending jobs reaches its limit; zero when one already has.</summary>
+    private TimeSpan TimeToNextLimit()
+    {
+        lock (_gate)
+        {
+            var left = _pending.Min(TimeLeft);
+            return left > TimeSpan.Zero ? left : TimeSpan.Zero;
         }
     }
 
