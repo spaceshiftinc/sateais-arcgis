@@ -70,8 +70,21 @@ public sealed class MaintenanceException(string message, int? retryAfterSeconds)
 {
     public const string MaintenanceCode = "MAINTENANCE";
 
+    /// <summary>However long the server says the stop lasts, ask again after this long: it may be back early.</summary>
+    public static readonly TimeSpan MaxPause = TimeSpan.FromHours(1);
+
     /// <summary>The server's <c>Retry-After</c>; null when it was absent or unreadable.</summary>
     public int? RetryAfterSeconds { get; } = retryAfterSeconds;
+
+    /// <summary>How long to leave the API alone before asking again; zero when it gave no time.</summary>
+    public TimeSpan Pause
+    {
+        get
+        {
+            var asked = TimeSpan.FromSeconds(RetryAfterSeconds ?? 0);
+            return asked < MaxPause ? asked : MaxPause;
+        }
+    }
 }
 
 /// <summary>The job succeeded, but its result is not GeoJSON and cannot become a layer.</summary>

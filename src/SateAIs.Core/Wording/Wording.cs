@@ -131,11 +131,12 @@ public static partial class Wording
 
     /// <summary>
     /// The API is stopped for planned maintenance, and roughly when to come back. Minutes round up:
-    /// a time that comes too early sends people back too soon. Null means no usable estimate.
+    /// a time that comes too early sends people back too soon. Null means no usable estimate, and
+    /// neither is one longer than a day: no planned stop lasts that long.
     /// </summary>
     public static string MaintenanceLabel(int? retryAfterSeconds)
     {
-        if (retryAfterSeconds is not { } seconds)
+        if (retryAfterSeconds is not { } seconds || seconds > 24 * 60 * 60)
         {
             return "SateAIs is under maintenance. Please try again later.";
         }

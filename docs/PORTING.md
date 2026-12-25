@@ -121,10 +121,14 @@ cannot drift without a test failing.
 Carried over from the QGIS plugin's hard-won details:
 
 - Polling every 30 s, give up after 5 consecutive errors or 24 h, and surface why
-  (`errors` / `expired` / `gone`)
+  (`errors` / `expired` / `gone`). The 24 h count per job from when it was first
+  tracked and end with one last check
 - Planned maintenance (503 with code `MAINTENANCE`) is not one of those errors: the
-  next check waits for the longer of 30 s and `Retry-After`, and the user is told
-  once per stop. Tracking a job or pressing Refresh ends the longer wait
+  next check waits for the longer of 30 s and `Retry-After`, but never more than an
+  hour. The sentence keeps the server's estimate, or none when it is missing,
+  unreadable or longer than a day. The user is told once per stop; the stop is over
+  once a whole round was answered. Tracking a job or pressing Refresh ends the longer
+  wait, and a stop met after that is told again
 - 404/410 means the server does not know the job: drop it from the list
 - The estimate request is debounced 600 ms and tagged with a generation number so
   a late response cannot overwrite a newer one

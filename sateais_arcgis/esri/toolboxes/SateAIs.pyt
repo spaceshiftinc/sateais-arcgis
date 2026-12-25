@@ -167,17 +167,48 @@ def guarded(execute):
     return wrapper
 
 
-def _sleep(seconds: int) -> None:
+def _sleep(seconds: float) -> None:
     """Sleep in one-second steps so Cancel takes effect quickly."""
-    for _ in range(seconds):
+    end = time.monotonic() + seconds
+    while (left := end - time.monotonic()) > 0:
         if arcpy.env.isCancelled:
             _fail("Cancelled.")
-        time.sleep(1)
+        time.sleep(min(1, left))
 
 
-def _load_result(client: Client, job_id: str, endpoint: str | None, out_param) -> None:
+class _Patience:
+    """How long one run keeps asking about its job, and what it says meanwhile.
+
+    One limit covers the job and its result, and one planned stop is said once
+    even when it is met in both.
+    """
+
+    def __init__(self) -> None:
+        self._deadline = time.monotonic() + MAX_WAIT_SECONDS
+        self._in_maintenance = False
+
+    def pause(self, seconds: float) -> None:
+        """Wait before asking again. At the limit the caller gets one last try."""
+        left = self._deadline - time.monotonic()
+        if left <= 0:
+            _fail(
+                "Gave up waiting after 24 hours. Pass the job ID to "
+                "'3 Results > Download Result' once it completes."
+            )
+        _sleep(min(seconds, left))
+
+    def sit_out(self, exc: api_errors.MaintenanceError, waiting_for: str) -> None:
+        if not self._in_maintenance:
+            self._in_maintenance = True
+            arcpy.AddWarning(f"{_report(exc)} Still waiting for the {waiting_for}.")
+        self.pause(max(POLL_INTERVAL_SECONDS, exc.pause))
+
+    def maintenance_over(self) -> None:
+        self._in_maintenance = False
+
+
+def _load_result(geojson: dict, endpoint: str | None, out_param) -> None:
     """Add a completed job's detections to the output feature class."""
-    geojson = client.jobs.result(job_id)
     layers.geojson_to_feature_class(geojson, out_param.valueAsText, endpoint)
     out_param.symbology = layers.detection_renderer_json(endpoint)
 
@@ -322,6 +353,8 @@ class ConfigureAccount:
                     )
                 else:
                     arcpy.AddMessage("Connected.")
+            except api_errors.MaintenanceError as exc:
+                arcpy.AddWarning(_report(exc))
             except Exception as exc:  # noqa: BLE001
                 arcpy.AddWarning(f"Could not reach the API: {_report(exc)}")
 
@@ -623,11 +656,13 @@ class RunDetection(_AoiToolBase):
             )
             return
 
-        job = self._wait(client, job.job_id)
+        patience = _Patience()
+        job = self._wait(client, job.job_id, patience)
         if job.is_failed:
             _fail(f"The job failed. {_describe_job_failure(job)}")
 
-        _load_result(client, job.job_id, endpoint, p["out_features"])
+        geojson = self._fetch_result(client, job.job_id, patience)
+        _load_result(geojson, endpoint, p["out_features"])
 
         out_aoi = p["out_aoi"].valueAsText
         if out_aoi:
@@ -685,7 +720,7 @@ class RunDetection(_AoiToolBase):
         return preview
 
     @staticmethod
-    def _wait(client: Client, job_id: str):
+    def _wait(client: Client, job_id: str, patience: _Patience | None = None):
         """Poll until the job finishes.
 
         Geoprocessing runs on its own thread, so the map stays usable while
@@ -694,20 +729,17 @@ class RunDetection(_AoiToolBase):
         maintenance is waited out and does not count as a failed check.
         """
         arcpy.SetProgressor("default", "Waiting for the job to finish...")
-        elapsed = 0
+        patience = patience or _Patience()
+        started = time.monotonic()
         errors = 0
-        in_maintenance = False
-        while elapsed < MAX_WAIT_SECONDS:
-            pause = POLL_INTERVAL_SECONDS
+        while True:
             try:
                 job = client.jobs.status(job_id)
             except api_errors.NotFoundError:
                 raise
             except api_errors.MaintenanceError as exc:
-                pause = min(max(pause, exc.retry_after or 0), MAX_WAIT_SECONDS - elapsed)
-                if not in_maintenance:
-                    in_maintenance = True
-                    arcpy.AddWarning(f"{_report(exc)} Still waiting for the job.")
+                patience.sit_out(exc, "job")
+                continue
             except api_errors.APIError:
                 errors += 1
                 if errors >= POLL_ERROR_BUDGET:
@@ -717,18 +749,21 @@ class RunDetection(_AoiToolBase):
                 )
             else:
                 errors = 0
-                in_maintenance = False
                 if job.is_terminal:
                     return job
-                arcpy.SetProgressorLabel(
-                    f"Running for {elapsed // 60} min (status: {job.status.value})"
-                )
-            _sleep(pause)
-            elapsed += pause
-        _fail(
-            "Gave up waiting after 24 hours. Pass the job ID to "
-            "'3 Results > Download Result' once it completes."
-        )
+                patience.maintenance_over()
+                minutes = int(time.monotonic() - started) // 60
+                arcpy.SetProgressorLabel(f"Running for {minutes} min (status: {job.status.value})")
+            patience.pause(POLL_INTERVAL_SECONDS)
+
+    @staticmethod
+    def _fetch_result(client: Client, job_id: str, patience: _Patience) -> dict:
+        """The result, waiting out maintenance as `_wait` does. Any other error ends the run."""
+        while True:
+            try:
+                return client.jobs.result(job_id)
+            except api_errors.MaintenanceError as exc:
+                patience.sit_out(exc, "result")
 
 
 # ===========================================================================
@@ -775,7 +810,7 @@ class DownloadResult:
         if job.is_failed:
             _fail(f"The job failed. {_describe_job_failure(job)}")
 
-        _load_result(client, job.job_id, job.endpoint_id, p["out_features"])
+        _load_result(client.jobs.result(job.job_id), job.endpoint_id, p["out_features"])
 
 
 class ListJobs:

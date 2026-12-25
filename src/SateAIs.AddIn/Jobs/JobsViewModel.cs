@@ -1,7 +1,6 @@
 using System.Collections.ObjectModel;
 using System.Diagnostics;
 using System.Text.Json;
-using SateAIs.AddIn.Analysis;
 using SateAIs.AddIn.Map;
 using SateAIs.Core;
 using SateAIs.Core.Api;
@@ -38,8 +37,7 @@ internal sealed class JobsViewModel : ObservableObject, IDisposable
         _poller.Completed += id => Ui.OnUiThread(() => OnStatusChanged(id, "completed"));
         _poller.Failed += (id, code, message) => Ui.OnUiThread(() => OnFailed(id, code, message));
         _poller.Abandoned += (id, reason) => Ui.OnUiThread(() => OnAbandoned(id, reason));
-        _poller.Maintenance += retryAfter => Ui.OnUiThread(() =>
-            Ui.Notify(Core.Wording.Wording.MaintenanceLabel(retryAfter) + " Your jobs are still being tracked."));
+        _poller.Maintenance += retryAfter => Ui.OnUiThread(() => Ui.Notify(Sentences.ForTracking(retryAfter)));
         _poller.AuthMissing += () => Ui.OnUiThread(() =>
             Ui.Notify("Job statuses cannot be updated — no API key is configured. Open Settings from the Analysis tab to set one."));
 

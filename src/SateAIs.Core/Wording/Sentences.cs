@@ -2,10 +2,10 @@ using System.Globalization;
 using SateAIs.Core.Api;
 using SateAIs.Core.Credentials;
 
-namespace SateAIs.AddIn.Analysis;
+namespace SateAIs.Core.Wording;
 
 /// <summary>What the user reads when a request fails. Same sentences as the QGIS plugin; never the server's text.</summary>
-internal static class Sentences
+public static class Sentences
 {
     public const string InvalidInput = "Please fill in the required fields.";
     public const string ServerUnavailable = "The server is temporarily unavailable. Please try again later.";
@@ -33,7 +33,7 @@ internal static class Sentences
     {
         if (e is ValidationException validation)
         {
-            var reason = Core.Wording.Wording.AreaLimitReason(validation.ServerMessage);
+            var reason = Wording.AreaLimitReason(validation.ServerMessage);
             if (reason.Length > 0)
             {
                 return reason;
@@ -78,7 +78,11 @@ internal static class Sentences
         _ => "No network connection. Please check your internet connection.",
     };
 
-    private static string Maintenance(MaintenanceException e) => Core.Wording.Wording.MaintenanceLabel(e.RetryAfterSeconds);
+    /// <summary>The API stopped for maintenance while jobs are being tracked.</summary>
+    public static string ForTracking(int? retryAfterSeconds) =>
+        Wording.MaintenanceLabel(retryAfterSeconds) + " Your jobs are still being tracked.";
+
+    private static string Maintenance(MaintenanceException e) => Wording.MaintenanceLabel(e.RetryAfterSeconds);
 
     public static string Connected(Account account)
     {
