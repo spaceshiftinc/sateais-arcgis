@@ -219,15 +219,51 @@ class TestStatusText:
         assert "environment variable" in text
 
 
-class _Jobs:
-    def __init__(self, answers):
-        self.answers = list(answers)
+class TestConfigureAccount:
+    @pytest.mark.parametrize(
+        ("exc", "expected"),
+        [
+            (
+                errors.MaintenanceError(503, "MAINTENANCE", "x", 300),
+                "SateAIs is under maintenance. Please try again in about 5 minutes.",
+            ),
+            (
+                errors.APIError(0, None, "refused"),
+                "Could not reach the API: "
+                "Could not reach the SateAIs API. Check your network connection.",
+            ),
+        ],
+    )
+    def test_maintenance_is_not_called_unreachable(self, toolbox, monkeypatch, exc, expected):
+        def me():
+            raise exc
 
-    def status(self, job_id):
-        answer = self.answers.pop(0)
+        said = []
+        monkeypatch.setattr(settings, "resolve_api_key", lambda: "sk_test")
+        monkeypatch.setattr(toolbox, "_client", lambda: SimpleNamespace(me=me))
+        monkeypatch.setattr(toolbox.arcpy, "AddWarning", said.append)
+        params = [_param("status"), _param("api_key"), _param("clear", False)]
+        toolbox.ConfigureAccount().execute(params, None)
+        assert said == [expected]
+
+
+class _Jobs:
+    def __init__(self, answers, results=()):
+        self.answers = list(answers)
+        self.results = list(results)
+
+    @staticmethod
+    def _next(queue):
+        answer = queue.pop(0)
         if isinstance(answer, Exception):
             raise answer
         return answer
+
+    def status(self, job_id):
+        return self._next(self.answers)
+
+    def result(self, job_id):
+        return self._next(self.results)
 
 
 def _client_with(answers):
@@ -260,13 +296,31 @@ class TestWait:
             toolbox.RunDetection._wait(client, "j")
 
 
+@pytest.fixture
+def clock(toolbox, monkeypatch):
+    """A clock that only the toolbox's own one-second sleeps move."""
+    clock = SimpleNamespace(now=0.0, on_sleep=lambda: None)
+
+    def sleep(seconds):
+        clock.now += seconds
+        clock.on_sleep()
+
+    monkeypatch.setattr(toolbox, "time", SimpleNamespace(monotonic=lambda: clock.now, sleep=sleep))
+    return clock
+
+
 class TestWaitDuringMaintenance:
     """A planned stop is waited out, never counted against the job."""
 
     @pytest.fixture(autouse=True)
-    def slept(self, toolbox, monkeypatch):
+    def slept(self, toolbox, monkeypatch, clock):
         slept: list[int] = []
-        monkeypatch.setattr(toolbox, "_sleep", slept.append)
+
+        def sleep(seconds):
+            slept.append(seconds)
+            clock.now += seconds
+
+        monkeypatch.setattr(toolbox, "_sleep", sleep)
         return slept
 
     @pytest.fixture
@@ -279,7 +333,11 @@ class TestWaitDuringMaintenance:
     def _maintenance(retry_after=None):
         return errors.MaintenanceError(503, "MAINTENANCE", "x", retry_after)
 
-    @pytest.mark.parametrize(("retry_after", "pause"), [(300, 300), (10, 30), (0, 30), (None, 30)])
+    # At most an hour, so an API that is back early is noticed
+    @pytest.mark.parametrize(
+        ("retry_after", "pause"),
+        [(300, 300), (10, 30), (0, 30), (None, 30), (3600, 3600), (3601, 3600), (86400, 3600)],
+    )
     def test_waits_the_longer_of_retry_after_and_the_interval(
         self, toolbox, slept, retry_after, pause
     ):
@@ -297,8 +355,137 @@ class TestWaitDuringMaintenance:
             "Still waiting for the job."
         ]
 
+    def test_is_said_again_for_the_next_stop(self, toolbox, warnings):
+        running = Job(job_id="j", status=JobStatus.PROCESSING)
+        done = Job(job_id="j", status=JobStatus.COMPLETED)
+        answers = [self._maintenance(300), running, self._maintenance(None), done]
+        toolbox.RunDetection._wait(_client_with(answers), "j")
+        assert warnings == [
+            "SateAIs is under maintenance. Please try again in about 5 minutes. "
+            "Still waiting for the job.",
+            "SateAIs is under maintenance. Please try again later. Still waiting for the job.",
+        ]
+
+    def test_another_error_does_not_end_the_stop(self, toolbox, warnings):
+        done = Job(job_id="j", status=JobStatus.COMPLETED)
+        stop = self._maintenance(300)
+        answers = [stop, errors.ServerError(502, None, "x"), stop, done]
+        toolbox.RunDetection._wait(_client_with(answers), "j")
+        assert sum("maintenance" in w for w in warnings) == 1
+
     def test_an_absurd_retry_after_still_ends_at_the_limit(self, toolbox, slept):
-        client = _client_with([self._maintenance(999_999_999)])
+        client = _client_with([self._maintenance(999_999_999)] * 25)
         with pytest.raises(toolbox._ToolFailed):
             toolbox.RunDetection._wait(client, "j")
         assert sum(slept) == toolbox.MAX_WAIT_SECONDS
+        assert client.jobs.answers == [], "asked every hour, and once more at the limit"
+
+    def test_the_limit_counts_the_time_the_requests_take(self, toolbox, clock):
+        def slow_status(job_id):
+            clock.now += 30
+            return Job(job_id="j", status=JobStatus.PROCESSING)
+
+        client = SimpleNamespace(jobs=SimpleNamespace(status=slow_status))
+        with pytest.raises(toolbox._ToolFailed):
+            toolbox.RunDetection._wait(client, "j")
+        assert clock.now <= toolbox.MAX_WAIT_SECONDS + 30
+
+
+class TestCancel:
+    def test_takes_effect_during_the_long_wait(self, toolbox, monkeypatch, clock):
+        said = []
+        monkeypatch.setattr(toolbox.arcpy, "AddError", said.append)
+        monkeypatch.setattr(toolbox.arcpy.env, "isCancelled", False)
+
+        def cancel_at_40():
+            toolbox.arcpy.env.isCancelled = clock.now >= 40
+
+        clock.on_sleep = cancel_at_40
+        client = _client_with([errors.MaintenanceError(503, "MAINTENANCE", "x", 3600)])
+        with pytest.raises(toolbox._ToolFailed):
+            toolbox.RunDetection._wait(client, "j")
+        assert said == ["Cancelled."]
+        assert clock.now == 40
+
+
+class TestRunDetectionResult:
+    """The run from submission to the loaded result, with only the drawing left out."""
+
+    RESULT = {"type": "FeatureCollection", "features": []}
+
+    @pytest.fixture
+    def run(self, toolbox, monkeypatch, clock):
+        def run(answers, results):
+            jobs = _Jobs(answers, results)
+            submitted = []
+
+            def submit(**_kwargs):
+                submitted.append("ship")
+                return Job(job_id="j", status=JobStatus.PENDING)
+
+            client = SimpleNamespace(jobs=jobs, analyze=SimpleNamespace(ship=submit))
+            seen = SimpleNamespace(loaded=[], warnings=[], errors=[], jobs=jobs)
+            tool = toolbox.RunDetection
+            monkeypatch.setattr(toolbox, "_client", lambda: client)
+            monkeypatch.setattr(tool, "_prepare_aoi", staticmethod(lambda _p: PREPARED))
+            monkeypatch.setattr(tool, "_report_area", staticmethod(lambda _p: None))
+            monkeypatch.setattr(tool, "_request_kwargs", staticmethod(lambda _p, _a: {}))
+            monkeypatch.setattr(tool, "_preview", staticmethod(lambda *_a: None))
+            monkeypatch.setattr(
+                toolbox.layers,
+                "geojson_to_feature_class",
+                lambda geojson, *_a: seen.loaded.append(geojson),
+            )
+            monkeypatch.setattr(toolbox.layers, "detection_renderer_json", lambda *_a: "")
+            monkeypatch.setattr(toolbox.layers, "describe_result", lambda *_a: "described")
+            monkeypatch.setattr(toolbox.arcpy, "AddWarning", seen.warnings.append)
+            monkeypatch.setattr(toolbox.arcpy, "AddError", seen.errors.append)
+            params = [
+                _param("mode", toolbox.SUBMIT_JOB),
+                _param("detection_type", "Ship detection"),
+                _param("job_id"),
+                _param("wait", True),
+                _param("out_features", "out"),
+                _param("out_aoi"),
+            ]
+            tool().execute(params, None)
+            assert submitted == ["ship"], "a submission must never be sent again on its own"
+            return seen
+
+        return run
+
+    @staticmethod
+    def _maintenance(retry_after):
+        return errors.MaintenanceError(503, "MAINTENANCE", "x", retry_after)
+
+    DONE = Job(job_id="j", status=JobStatus.COMPLETED)
+
+    def test_maintenance_while_fetching_the_result_is_waited_out(self, run, clock):
+        seen = run([self.DONE], [self._maintenance(300), self._maintenance(7200), self.RESULT])
+        assert seen.loaded == [self.RESULT]
+        assert seen.errors == []
+        assert clock.now == 300 + 3600
+        assert seen.warnings == [
+            "SateAIs is under maintenance. Please try again in about 5 minutes. "
+            "Still waiting for the result.",
+            "described",
+        ]
+
+    def test_one_stop_across_the_status_and_the_result_is_said_once(self, run):
+        stop = self._maintenance(300)
+        seen = run([stop, self.DONE], [stop, self.RESULT])
+        assert seen.loaded == [self.RESULT]
+        assert sum("maintenance" in w for w in seen.warnings) == 1
+
+    def test_the_limit_is_one_for_the_job_and_its_result(self, toolbox, run, clock):
+        stop = self._maintenance(3600)
+        seen = run([stop] * 10 + [self.DONE], [stop] * 15)
+        assert seen.loaded == []
+        assert len(seen.errors) == 1 and "after 24 hours" in seen.errors[0]
+        assert clock.now == toolbox.MAX_WAIT_SECONDS
+        assert seen.jobs.results == [], "asked once more at the limit"
+
+    def test_any_other_error_still_ends_the_run(self, toolbox, run, clock):
+        seen = run([self.DONE], [errors.ServerError(503, "SERVICE_UNAVAILABLE", "x")])
+        assert seen.errors == [toolbox.SERVER_UNAVAILABLE]
+        assert clock.now == 0

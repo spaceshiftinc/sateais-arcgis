@@ -275,6 +275,9 @@ public class JobPollerTests
     [InlineData(10, 30)]
     [InlineData(0, 30)]
     [InlineData(null, 30)]
+    [InlineData(3600, 3600)]
+    [InlineData(3601, 3600)] // at most an hour, so an API that is back early is noticed
+    [InlineData(86400, 3600)]
     public async Task During_maintenance_the_next_check_is_the_later_of_retry_after_and_the_interval(int? retryAfter, double wait)
     {
         var script = new Script(Maintenance(retryAfter), JobStatus.Processing, JobStatus.Completed);
@@ -321,6 +324,87 @@ public class JobPollerTests
         Assert.Equal([300, null], reported);
     }
 
+    /// <summary>Follows the jobs over one list of answers, given in the order they are asked, and returns what was reported.</summary>
+    private static async Task<List<int?>> ReportedMaintenance(string[] jobIds, params object[] answers)
+    {
+        var script = new Script(answers);
+        var poller = new JobPoller(script.Fetch, delay: script.Delay);
+        var reported = new List<int?>();
+        poller.Maintenance += reported.Add;
+        poller.Track(jobIds);
+        await poller.Loop!;
+        return reported;
+    }
+
+    [Fact]
+    public async Task A_stop_that_only_some_jobs_run_into_is_reported_once() =>
+        Assert.Equal([300], await ReportedMaintenance(
+            ["a", "b"],
+            Maintenance(300), JobStatus.Processing,
+            JobStatus.Processing, Maintenance(300),
+            Maintenance(300), JobStatus.Processing,
+            JobStatus.Completed, JobStatus.Completed));
+
+    [Fact]
+    public async Task A_round_in_which_every_job_was_answered_ends_the_stop() =>
+        Assert.Equal([300, 600], await ReportedMaintenance(
+            ["a", "b"],
+            Maintenance(300), JobStatus.Processing,
+            JobStatus.Processing, JobStatus.Processing,
+            Maintenance(600), JobStatus.Processing,
+            JobStatus.Completed, JobStatus.Completed));
+
+    [Fact]
+    public async Task Another_error_does_not_end_the_stop() =>
+        Assert.Equal([300], await ReportedMaintenance(
+            ["a"],
+            Maintenance(300), new ServerException(502, null, "x"), Maintenance(300), JobStatus.Completed));
+
+    [Fact]
+    public async Task A_stop_met_after_tracking_expired_is_reported_again()
+    {
+        var now = DateTimeOffset.UnixEpoch;
+        var script = new Script(Maintenance(60), Maintenance(60), Maintenance(60), JobStatus.Completed);
+        var poller = new JobPoller(
+            script.Fetch,
+            maxTracking: TimeSpan.FromSeconds(60),
+            delay: (wait, _) =>
+            {
+                now += wait;
+                return Task.CompletedTask;
+            },
+            clock: () => now);
+        var reported = new List<int?>();
+        var abandoned = new List<AbandonReason>();
+        poller.Maintenance += reported.Add;
+        poller.Abandoned += (_, reason) => abandoned.Add(reason);
+        poller.Track(["a"]);
+        await poller.Loop!;
+        Assert.Equal([AbandonReason.Expired], abandoned);
+        Assert.Equal([60], reported);
+
+        poller.Track(["a"]);
+        await poller.Loop!;
+
+        Assert.Equal([60, 60], reported);
+    }
+
+    [Fact]
+    public async Task A_stop_met_after_tracking_again_during_the_wait_is_reported_again()
+    {
+        var script = new Script(Maintenance(3600), Maintenance(600), JobStatus.Completed);
+        var asked = 0;
+        var poller = new JobPoller(script.Fetch, delay: (wait, ct) => asked++ == 0 ? Task.Delay(wait, ct) : Task.CompletedTask);
+        var reported = new List<int?>();
+        poller.Maintenance += reported.Add;
+        poller.Track(["a"]);
+
+        poller.Track(["a"]);
+        await poller.Loop!.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal([3600, 600], reported);
+    }
+
     [Fact]
     public async Task Stop_takes_effect_during_the_long_wait()
     {
@@ -351,10 +435,95 @@ public class JobPollerTests
     }
 
     [Fact]
+    public async Task A_long_wait_that_was_cut_short_drops_its_timer()
+    {
+        var script = new Script(Maintenance(3600), JobStatus.Completed);
+        CancellationToken timer = default;
+        var poller = new JobPoller(script.Fetch, delay: (wait, ct) =>
+        {
+            timer = ct;
+            return Task.Delay(wait, ct);
+        });
+        poller.Track(["a"]);
+
+        poller.Track(["a"]);
+        await poller.Loop!.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.True(timer.IsCancellationRequested);
+    }
+
+    [Fact]
+    public async Task The_limit_counts_from_when_each_job_was_first_tracked()
+    {
+        // "b" joins after 23 h 30 min of a day-long stop; "a" must not be followed into "b"'s day.
+        var now = DateTimeOffset.UnixEpoch;
+        var asked = new List<(string Job, double Hour)>();
+        var expired = new List<(string Job, double Hour)>();
+        double Hour() => (now - DateTimeOffset.UnixEpoch).TotalHours;
+        JobPoller? poller = null;
+        poller = new JobPoller(
+            (id, _) =>
+            {
+                asked.Add((id, Hour()));
+                throw Maintenance(86400);
+            },
+            delay: (wait, _) =>
+            {
+                if (Hour() == 23)
+                {
+                    now += TimeSpan.FromMinutes(30);
+                    poller!.Track(["b"]);
+                    return new TaskCompletionSource().Task; // the wait is cut short instead
+                }
+                now += wait;
+                return Task.CompletedTask;
+            },
+            clock: () => now);
+        poller.Abandoned += (id, reason) =>
+        {
+            Assert.Equal(AbandonReason.Expired, reason);
+            expired.Add((id, Hour()));
+        };
+
+        poller.Track(["a"]);
+        await poller.Loop!.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal([("a", 24), ("b", 47.5)], expired);
+        Assert.Equal(("a", 24), asked.Last(x => x.Job == "a")); // asked once more before giving up
+        Assert.Equal(("b", 47.5), asked[^1]);
+    }
+
+    [Fact]
+    public async Task A_job_that_finished_by_the_limit_is_not_given_up()
+    {
+        var now = DateTimeOffset.UnixEpoch;
+        var script = new Script([.. Enumerable.Repeat(Maintenance(86400), 24), JobStatus.Completed]);
+        var poller = new JobPoller(
+            script.Fetch,
+            delay: (wait, _) =>
+            {
+                now += wait;
+                return Task.CompletedTask;
+            },
+            clock: () => now);
+        var completed = new List<string>();
+        var abandoned = new List<AbandonReason>();
+        poller.Completed += completed.Add;
+        poller.Abandoned += (_, reason) => abandoned.Add(reason);
+
+        poller.Track(["a"]);
+        await poller.Loop!;
+
+        Assert.Equal(["a"], completed);
+        Assert.Empty(abandoned);
+        Assert.Equal(JobPoller.DefaultMaxTracking, now - DateTimeOffset.UnixEpoch);
+    }
+
+    [Fact]
     public async Task An_absurd_retry_after_still_ends_at_the_tracking_limit()
     {
         var now = DateTimeOffset.UnixEpoch;
-        var script = new Script(Maintenance(int.MaxValue));
+        var script = new Script([.. Enumerable.Repeat(Maintenance(int.MaxValue), 25)]);
         var poller = new JobPoller(
             script.Fetch,
             delay: (wait, _) =>
@@ -370,6 +539,6 @@ public class JobPollerTests
         await poller.Loop!;
 
         Assert.Equal([("a", AbandonReason.Expired)], abandoned);
-        Assert.True(now - DateTimeOffset.UnixEpoch <= JobPoller.DefaultMaxTracking + TimeSpan.FromSeconds(1));
+        Assert.Equal(JobPoller.DefaultMaxTracking, now - DateTimeOffset.UnixEpoch);
     }
 }

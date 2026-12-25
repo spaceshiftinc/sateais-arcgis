@@ -515,6 +515,24 @@
         7260
       ],
       "expected": "SateAIs is under maintenance. Please try again in about 2 hours 1 minute."
+    },
+    {
+      "args": [
+        86400
+      ],
+      "expected": "SateAIs is under maintenance. Please try again in about 24 hours."
+    },
+    {
+      "args": [
+        86401
+      ],
+      "expected": "SateAIs is under maintenance. Please try again later."
+    },
+    {
+      "args": [
+        999999999
+      ],
+      "expected": "SateAIs is under maintenance. Please try again later."
     }
   ],
   "warning_messages": [
